@@ -1,4 +1,8 @@
 import torch
+import os
+os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"  # allow CPU fallback for missing MPS ops
+import torch
+torch.set_float32_matmul_precision("high")
 import numpy as np
 import gradio as gr
 import torch.nn.functional as F
@@ -6,13 +10,34 @@ from transformers import AutoTokenizer, AutoModel
 import time
 import re
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
+if torch.cuda.is_available():
+    device = 'cuda'
+    dtype = torch.bfloat16
+elif torch.backends.mps.is_available():
+    device = 'mps'
+    dtype = torch.float16  # MPS prefers fp16
+else:
+    device = 'cpu'
+    dtype = torch.float32
 print(f"Using device: {device}")
 
 # Load model and tokenizer
 tokenizer = AutoTokenizer.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True)
-model = AutoModel.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True, 
-                                  torch_dtype=torch.bfloat16).to(device)
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
+
+model = AutoModel.from_pretrained(
+    'GSAI-ML/LLaDA-8B-Instruct',
+    trust_remote_code=True,
+    torch_dtype=dtype,
+    low_cpu_mem_usage=True,
+    attn_implementation='eager',  # avoid SDPA kernels on MPS
+)
+# Disable KV cache (MDM does not support it)
+if hasattr(model, 'config') and hasattr(model.config, 'use_cache'):
+    model.config.use_cache = False
+
+model = model.to(device).eval()
 
 # Constants
 MASK_TOKEN = "[MASK]"
@@ -58,18 +83,25 @@ def format_chat_history(history):
     return messages
 
 def add_gumbel_noise(logits, temperature):
-    '''
-    The Gumbel max is a method for sampling categorical distributions.
-    According to arXiv:2409.02908, for MDM, low-precision Gumbel Max improves perplexity score but reduces generation quality.
-    Thus, we use float64.
-    '''
+    """
+    Add Gumbel noise in a dtype-safe way. On MPS, float64 is unsupported, so use float32;
+    elsewhere float64 is fine.
+    """
     if temperature <= 0:
         return logits
-        
-    logits = logits.to(torch.float64)
-    noise = torch.rand_like(logits, dtype=torch.float64)
-    gumbel_noise = (- torch.log(noise)) ** temperature
-    return logits.exp() / gumbel_noise
+
+    # Pick a compute dtype that works on the current device
+    compute_dtype = torch.float32 if logits.device.type == "mps" else torch.float64
+
+    l = logits.to(compute_dtype)
+    # Standard Gumbel(0,1): -log(-log(U))
+    eps = 1e-9
+    u = torch.rand_like(l, dtype=compute_dtype)
+    g = -torch.log(-torch.log(u.clamp(min=eps)).clamp(min=eps))
+
+    # Temperature as a divisor (common convention). Avoid div-by-zero.
+    l = l / max(temperature, 1e-8)
+    return l + g
 
 def get_num_transfer_tokens(mask_index, steps):
     '''
@@ -124,8 +156,9 @@ def generate_response_with_visualization(model, tokenizer, device, messages, gen
     
     # Prepare the prompt using chat template
     chat_input = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-    input_ids = tokenizer(chat_input)['input_ids']
-    input_ids = torch.tensor(input_ids).to(device).unsqueeze(0)
+    enc = tokenizer(chat_input, add_special_tokens=True)
+    input_ids = enc['input_ids']
+    input_ids = torch.tensor(input_ids, dtype=torch.long, device=device).unsqueeze(0)
     
     # For generation
     prompt_length = input_ids.shape[1]
@@ -202,6 +235,9 @@ def generate_response_with_visualization(model, tokenizer, device, messages, gen
                 logits = un_logits + (cfg_scale + 1) * (logits - un_logits)
             else:
                 logits = model(x).logits
+            # ensure no cache flows into forward() calls
+            if hasattr(model, 'generation_config') and getattr(model.generation_config, 'use_cache', None) is not False:
+                model.generation_config.use_cache = False
             
             # Apply Gumbel noise for sampling
             logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
@@ -209,7 +245,8 @@ def generate_response_with_visualization(model, tokenizer, device, messages, gen
             
             # Calculate confidence scores for remasking
             if remasking == 'low_confidence':
-                p = F.softmax(logits.to(torch.float64), dim=-1)
+                compute_dtype = torch.float32 if logits.device.type == "mps" else torch.float64
+                p = F.softmax(logits.to(compute_dtype), dim=-1)
                 x0_p = torch.squeeze(
                     torch.gather(p, dim=-1, index=torch.unsqueeze(x0, -1)), -1)  # b, l
             elif remasking == 'random':
@@ -336,7 +373,7 @@ def create_chatbot_demo():
                     label="Generation Length"
                 )
                 steps = gr.Slider(
-                    minimum=8, maximum=64, value=32, step=4,
+                    minimum=8, maximum=512, value=32, step=32,
                     label="Denoising Steps"
                 )
             with gr.Row():

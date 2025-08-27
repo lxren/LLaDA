@@ -42,7 +42,7 @@ def get_num_transfer_tokens(mask_index, steps):
 
 @ torch.no_grad()
 def generate(model, prompt, steps=128, gen_length=128, block_length=128, temperature=0.,
-             cfg_scale=0., remasking='low_confidence', mask_id=126336):
+             cfg_scale=0., confidence_threshold=0.7, remasking='low_confidence', mask_id=126336):
     '''
     Args:
         model: Mask predictor.
@@ -52,6 +52,7 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
         block_length: Block length, less than or equal to gen_length. If less than gen_length, it means using semi_autoregressive remasking.
         temperature: Categorical distribution sampling temperature.
         cfg_scale: Unsupervised classifier-free guidance scale.
+        confidence_threshold: Confidence threshold for remasking.
         remasking: Remasking strategy. 'low_confidence' or 'random'.
         mask_id: The toke id of [MASK] is 126336.
     '''
@@ -88,6 +89,7 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
                 p = F.softmax(logits, dim=-1)
                 x0_p = torch.squeeze(
                     torch.gather(p, dim=-1, index=torch.unsqueeze(x0, -1)), -1) # b, l
+                x0_p = torch.where(x0_p >= confidence_threshold, x0_p, torch.full_like(x0_p, -np.inf))
             elif remasking == 'random':
                 x0_p = torch.rand((x0.shape[0], x0.shape[1]), device=x0.device)
             else:
@@ -108,7 +110,7 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
 
 
 def main():
-    device = 'cuda'
+    device = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
 
     model = AutoModel.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True, torch_dtype=torch.bfloat16).to(device).eval()
     tokenizer = AutoTokenizer.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True)
